@@ -1,19 +1,24 @@
 # Virtual environment
-.venv
+.venv/
 venv/
 experiments-venv/
 
 # Python cache and compiled files
-**/pycache/
-**/*.pyc
-**/*.pyo
-**/*.pyd
+__pycache__/
+*.py[cod]
 
 # Local package builds and test runs
 *.egg-info/
 build/
 dist/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# macOS filesystem metadata
+.DS_Store
 
 # Local market data and experiment artifacts
 /data/
