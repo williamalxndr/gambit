@@ -243,3 +243,10 @@ financing, market impact or stochastic execution.
 Design reference — *Gambit v0 · Trading environment specification*, 27 December
 2026, §§B2, C1–C7, D1–D4 and E2. The worked ledger in §F2 is reproduced in
 `tests/test_accounting.py`.
+
+## ETHUSDT order book replay
+
+The offline ETHUSDT workflow preserves Bybit book depth in the source ZIP
+and generates causal Parquet features from local data. See the
+[ETHUSDT training protocol](docs/ethusdt-training.md) for the loader, CLI,
+execution assumptions, and inputs needed before training.
