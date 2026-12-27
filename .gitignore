@@ -15,11 +15,8 @@ build/
 dist/
 .pytest_cache/
 
-# Downloaded market data are local research inputs.
-data/.cache/
-data/*/*.csv
-data/*/*.csv.tmp
-data/*.json.tmp
-data/raw/ethusdt/
-data/processed/ethusdt/
+# Local market data and experiment artifacts
+/data/
+/experiments/models/
+/experiments/results/
 
