@@ -10,10 +10,15 @@ import gymnasium as gym
 import numpy as np
 import pyarrow.parquet as pq
 
+from .ethusdt_minutes import MINUTE_CONTRACT_KEY, MINUTE_FEATURES, MINUTE_MS
 from .l2 import DAY_MS, DECISION_DEPTH, sweep_levels
 
 MARKET = ("bid_price", "ask_price", "mid_price", "microprice", "imbalance_l1", "ofi_l1")
-OBSERVATION_COLUMNS = ("decision_ms", "book_asof_ms", "mark_asof_ms", "mark_price", *MARKET)
+LEDGER_COLUMNS = ("decision_ms", "mark_asof_ms", "mark_price")
+OBSERVATION_COLUMNS = (*LEDGER_COLUMNS, "book_asof_ms", *MARKET)
+MINUTE_COLUMNS = (*LEDGER_COLUMNS, "summary_window_end_ms", "summary_available_ms", *MINUTE_FEATURES)
+BOOK_FEATURE_NAMES = ("relative_spread", "microprice_offset", "imbalance_l1", "ofi_l1", "mark_basis")
+ACCOUNT_FEATURE_NAMES = ("position_fraction", "log_equity_ratio", "remaining_fraction")
 EXECUTION_COLUMNS = (
     "arrival_ms", "arrival_asof_ms", "bid_levels", "ask_levels", "funding_before_usdt_per_eth",
     "funding_after_usdt_per_eth",
@@ -34,12 +39,19 @@ class ReplayConfig:
     min_notional: float
     lookback: int = 1
     use_depth: bool = False
+    use_minute_summary: bool = False
+    minute_features: tuple[str, ...] = ()
 
 
 @lru_cache(maxsize=3)
-def load_tape(path, use_depth):
-    columns = (*OBSERVATION_COLUMNS, *EXECUTION_COLUMNS, *(DECISION_DEPTH if use_depth else ()))
-    return pq.ParquetFile(path).read(columns=list(columns))
+def load_tape(path, use_depth, use_minute_summary=False):
+    return pq.ParquetFile(path).read(columns=[*observation_columns(use_depth, use_minute_summary), *EXECUTION_COLUMNS])
+
+
+def observation_columns(use_depth, use_minute_summary):
+    if use_minute_summary:
+        return MINUTE_COLUMNS
+    return (*OBSERVATION_COLUMNS, *(DECISION_DEPTH if use_depth else ()))
 
 
 class PerpetualReplay(gym.Env):
@@ -50,19 +62,57 @@ class PerpetualReplay(gym.Env):
         self.config = config
         if config.lookback < 1 or not 0 < config.latency_ms < config.interval_ms:
             raise ValueError("Lookback and decision/arrival clocks must be valid")
+        self.minute_contract = None
+        if config.use_minute_summary:
+            if config.interval_ms != MINUTE_MS or config.use_depth:
+                raise ValueError("Minute summaries require a 60,000 ms interval and their own observation profile")
+            self.feature_names = tuple(config.minute_features) or MINUTE_FEATURES
+            if not set(self.feature_names).issubset(MINUTE_FEATURES) or len(set(self.feature_names)) != len(self.feature_names):
+                raise ValueError("Invalid or duplicate selected minute features")
+        else:
+            if config.minute_features:
+                raise ValueError("Only the minute-summary profile supports minute feature selection")
+            depth_names = ("imbalance_l5", "imbalance_l10", "log_bid_qty_l10", "log_ask_qty_l10")
+            self.feature_names = (*BOOK_FEATURE_NAMES, *(depth_names if config.use_depth else ()))
+        required = {*observation_columns(config.use_depth, config.use_minute_summary), *EXECUTION_COLUMNS}
         # Each pair describes a continuous range of eligible starts inside one UTC day.
         self.starts = []
         self.counts = []
         for path in self.paths:
             source = pq.ParquetFile(path)
-            if config.use_depth and not set(DECISION_DEPTH).issubset(source.schema_arrow.names):
+            missing = required.difference(source.schema_arrow.names)
+            if config.use_depth and set(DECISION_DEPTH).intersection(missing):
                 raise ValueError(f"{path} lacks decision-time L2 features. Rebuild it or choose --book-features l1.")
-            tape = source.read(columns=["decision_ms", "arrival_ms"])
+            if missing:
+                raise ValueError(f"{path} lacks replay columns: {', '.join(sorted(missing))}")
+            metadata = source.schema_arrow.metadata or {}
+            interval = metadata.get(b"decision_ms")
+            if interval is not None and int(interval) != config.interval_ms:
+                raise ValueError(f"Mismatched decision interval in {path}")
+            clocks = ["decision_ms", "arrival_ms"]
+            if config.use_minute_summary:
+                contract = metadata.get(MINUTE_CONTRACT_KEY)
+                if not contract or metadata.get(b"instrument") != b"Bybit linear ETHUSDT":
+                    raise ValueError(f"{path} lacks an ETHUSDT minute-summary contract; use adapt_ethusdt_minutes.py")
+                if self.minute_contract not in (None, contract):
+                    raise ValueError("Minute-summary data definitions differ across selected partitions")
+                self.minute_contract = contract
+                clocks = [*MINUTE_COLUMNS, *EXECUTION_COLUMNS[:2]]
+            tape = source.read(columns=clocks)
             times = tape["decision_ms"].to_numpy()
-            if (np.diff(times) <= 0).any() or (
+            if not np.isfinite(times).all() or (np.diff(times) <= 0).any() or (
                 tape["arrival_ms"].to_numpy() - times != config.latency_ms
             ).any():
                 raise ValueError(f"Invalid timing or mismatched latency in {path}")
+            if config.use_minute_summary:
+                if not all(np.isfinite(tape[name].to_numpy()).all() for name in clocks):
+                    raise ValueError(f"Nonfinite minute state or execution clock in {path}")
+                if ((tape["summary_window_end_ms"].to_numpy() > tape["summary_available_ms"].to_numpy()).any()
+                        or (tape["summary_available_ms"].to_numpy() > times).any()
+                        or (tape["mark_asof_ms"].to_numpy() >= times).any()
+                        or (tape["arrival_asof_ms"].to_numpy() >= tape["arrival_ms"].to_numpy()).any()
+                        or (tape["mark_price"].to_numpy() <= 0).any()):
+                    raise ValueError(f"Invalid minute readiness, mark, or execution clock in {path}")
             partition = path.parent.name
             if partition.startswith("date="):
                 day = date.fromisoformat(partition.removeprefix("date="))
@@ -79,9 +129,8 @@ class PerpetualReplay(gym.Env):
         if not len(self.cumulative):
             raise ValueError("No complete ETHUSDT episodes in the selected date range")
         self.action_space = gym.spaces.Box(-1.0, 1.0, (1,), dtype=np.float32)
-        self.market_width = 9 if config.use_depth else 5
         self.observation_space = gym.spaces.Box(
-            -np.inf, np.inf, (self.market_width * config.lookback + 3,), dtype=np.float32
+            -np.inf, np.inf, (len(self.feature_names) * config.lookback + len(ACCOUNT_FEATURE_NAMES),), dtype=np.float32
         )
         self.done = True
 
@@ -111,7 +160,7 @@ class PerpetualReplay(gym.Env):
         group = int(self.cumulative.searchsorted(selection, side="right"))
         path, start = self.starts[group]
         offset = int(selection - (self.cumulative[group - 1] if group else 0))
-        self.tape = load_tape(path, self.config.use_depth).slice(
+        self.tape = load_tape(path, self.config.use_depth, self.config.use_minute_summary).slice(
             start + offset, self.config.horizon + self.config.lookback
         )
         self.times = self.tape["decision_ms"].to_numpy()
@@ -130,9 +179,11 @@ class PerpetualReplay(gym.Env):
     @property
     def imbalance(self):
         """Latest L1 imbalance, exposed to the deterministic comparison policy."""
-        return float(self.market[self._index, 2])
+        return float(self.tape["imbalance_l1"][self._index].as_py())
 
     def _market_features(self):
+        if self.config.use_minute_summary:
+            return np.column_stack([self.tape[name].to_numpy() for name in self.feature_names]).astype(np.float32)
         fields = (*OBSERVATION_COLUMNS, *(DECISION_DEPTH if self.config.use_depth else ()))
         values = {name: self.tape[name].to_numpy() for name in fields}
         if not all(np.isfinite(column).all() for column in values.values()):

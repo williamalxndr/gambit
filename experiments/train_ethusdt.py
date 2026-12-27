@@ -35,6 +35,46 @@ def tape_paths(root, first, stop):
     ]
 
 
+def build_splits(args, *, holdout=False):
+    from gambit.ethusdt import PerpetualReplay, ReplayConfig
+
+    config = ReplayConfig(args.interval_ms, args.latency_ms, args.horizon, args.initial_equity,
+                          args.taker_fee, args.max_eth, args.max_notional_fraction, args.qty_step,
+                          args.min_qty, args.min_notional, args.lookback, args.book_features == "l2",
+                          args.book_features == "minute", args.minute_features)
+    dates = {"train": (args.train_start, args.val_start), "validation": (args.val_start, args.test_start)}
+    if holdout:
+        dates["holdout"] = (args.test_start, args.test_end)
+    splits = {}
+    for label, (first, stop) in dates.items():
+        paths = tape_paths(args.tape, first, stop)
+        if not paths:
+            raise ValueError(f"No prepared ETHUSDT tape partitions for {label} [{first}, {stop})")
+        splits[label] = PerpetualReplay(paths, config)
+    if len({env.minute_contract for env in splits.values()}) != 1:
+        raise ValueError("Minute-summary data definitions differ across experiment splits")
+    if len(splits["validation"].validation_starts(2)) < 2:
+        raise ValueError("Need at least two non-overlapping validation episodes")
+    return splits
+
+
+def preflight(args):
+    """Validate complete train, validation, and holdout inputs without fitting or scoring."""
+    from gambit.ethusdt import ACCOUNT_FEATURE_NAMES
+
+    splits = build_splits(args, holdout=True)
+    info = {}
+    for label, env in splits.items():
+        obs, _ = env.reset(options={"start": 0})
+        env.step([0.0])
+        info[label] = {"first_partition": env.paths[0].parent.name, "last_partition": env.paths[-1].parent.name,
+                       "partitions": len(env.paths), "eligible_starts": env.eligible_count,
+                       "nonoverlapping_episodes": len(env.validation_starts()), "observation_size": len(obs)}
+        env.close()
+    print(json.dumps({"splits": info, "market_features": env.feature_names, "account_features": ACCOUNT_FEATURE_NAMES,
+                      "minute_summary_contract": json.loads(env.minute_contract) if env.minute_contract else None}, indent=2))
+
+
 def score_episodes(env, starts, label, action_for_observation):
     """Use the same market windows and cost model for every policy."""
     for start in starts:
@@ -115,34 +155,28 @@ def train(args):
     from stable_baselines3.common.monitor import Monitor
     from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
-    from gambit.ethusdt import PerpetualReplay, ReplayConfig
+    from gambit.ethusdt import ACCOUNT_FEATURE_NAMES
 
     torch.set_num_threads(args.threads)
-    train_paths = tape_paths(args.tape, args.train_start, args.val_start)
-    val_paths = tape_paths(args.tape, args.val_start, args.test_start)
-    if not train_paths or not val_paths:
-        raise ValueError("Both training and validation need prepared ETHUSDT tape partitions")
-    config = ReplayConfig(args.interval_ms, args.latency_ms, args.horizon, args.initial_equity,
-                          args.taker_fee, args.max_eth, args.max_notional_fraction, args.qty_step,
-                          args.min_qty, args.min_notional, args.lookback, args.book_features == "l2")
+    splits = build_splits(args)
+    training_env, validation = splits["train"], splits["validation"]
     training = VecNormalize(
-        DummyVecEnv([lambda: Monitor(PerpetualReplay(train_paths, config))]),
+        DummyVecEnv([lambda: Monitor(training_env)]),
         norm_obs=True, norm_reward=False, gamma=1.0,
     )
-    validation = PerpetualReplay(val_paths, config)
     validation_starts = validation.validation_starts(args.val_episodes)
-    if len(validation_starts) < 2:
-        raise ValueError("Need at least two validation starts")
     args.output.mkdir(parents=True, exist_ok=True)
     log_path = args.output / "learning_curve.csv"
     if log_path.exists():
         raise FileExistsError(f"{log_path} already exists. Choose a new --output directory.")
     manifest = {k: str(v) if isinstance(v, (Path, date)) else v for k, v in vars(args).items()}
     manifest.update(
-        tape=str(args.tape.resolve()), replay=asdict(config),
-        train_files=[str(path.resolve()) for path in train_paths],
-        validation_files=[str(path.resolve()) for path in val_paths], validation_starts=validation_starts,
+        tape=str(args.tape.resolve()), replay=asdict(training_env.config),
+        train_files=[str(path.resolve()) for path in training_env.paths],
+        validation_files=[str(path.resolve()) for path in validation.paths], validation_starts=validation_starts,
         observation_size=validation.observation_space.shape[0],
+        market_features=training_env.feature_names, account_features=ACCOUNT_FEATURE_NAMES,
+        minute_summary_contract=training_env.minute_contract.decode() if training_env.minute_contract else None,
     )
     (args.output / "run.json").write_text(json.dumps(manifest, indent=2) + "\n")
     policy = PPO if args.algo == "PPO" else SAC
@@ -229,6 +263,8 @@ def evaluate_holdout(args):
         raise FileExistsError(f"{dest} already exists. Choose a new --output file.")
     torch.set_num_threads(args.threads)
     env = PerpetualReplay(paths, config)
+    if env.minute_contract is not None and env.minute_contract.decode() != manifest.get("minute_summary_contract"):
+        raise ValueError("Holdout minute-summary definition differs from the trained policy")
     starts = env.validation_starts(args.test_episodes or None)
     model_class = {"PPO": PPO, "SAC": SAC}[manifest["algo"]]
     model = model_class.load(run / "best_model.zip", device="cpu")
@@ -258,6 +294,7 @@ def main():
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--plot-only", type=Path, help="Render an existing learning_curve.csv")
     mode.add_argument("--evaluate-only", type=Path, help="Run locked holdout from a completed run directory")
+    mode.add_argument("--preflight", action="store_true", help="Validate all tape splits without training")
     cli.add_argument("--show", action="store_true")
     cli.add_argument("--tape", type=Path)
     cli.add_argument("--output", type=Path, help="Train output directory or holdout CSV")
@@ -269,10 +306,12 @@ def main():
     cli.add_argument("--val-episodes", type=int, default=24)
     cli.add_argument("--test-episodes", type=int, default=128, help="Holdout episodes, or 0 for all")
     cli.add_argument("--fee-multiplier", type=float, default=1.0, help="Holdout fee stress")
-    cli.add_argument("--interval-ms", type=int, default=1000)
-    cli.add_argument("--horizon", type=int, default=180)
+    cli.add_argument("--interval-ms", type=int, help="Default: 60,000 for minute summaries, otherwise 1,000")
+    cli.add_argument("--horizon", type=int, help="Episode steps; default 60 for minute summaries, otherwise 180")
     cli.add_argument("--lookback", type=int, default=32, help="Consecutive decision rows in each observation")
-    cli.add_argument("--book-features", choices=["l1", "l2"], default="l2")
+    cli.add_argument("--book-features", choices=["l1", "l2", "minute"], default="l2")
+    cli.add_argument("--minute-features", type=lambda value: tuple(item.strip() for item in value.split(",")),
+                     default=(), help="Optional ordered subset of named minute features for ablation")
     cli.add_argument("--net-arch", type=parse_net_arch, default=DEFAULT_NET_ARCH,
                      help="Comma-separated hidden widths (256,256,128), or default for the SB3 baseline")
     for flag in ("train-start", "val-start", "test-start", "test-end"):
@@ -290,6 +329,10 @@ def main():
             cli.error("Invalid holdout episode count, fee multiplier or thread count")
         evaluate_holdout(args)
         return
+    if args.interval_ms is None:
+        args.interval_ms = 60_000 if args.book_features == "minute" else 1000
+    if args.horizon is None:
+        args.horizon = 60 if args.book_features == "minute" else 180
     if args.output is None:
         args.output = Path(__file__).resolve().parent / "results/ETHUSDT" / args.algo / f"seed_{args.seed}"
     numeric = ("initial_equity", "taker_fee", "max_eth", "max_notional_fraction",
@@ -297,7 +340,7 @@ def main():
     required = ("tape", "train_start", "val_start", "test_start", "test_end", "latency_ms", *numeric)
     missing = ["--" + k.replace("_", "-") for k in required if getattr(args, k) is None]
     if missing:
-        cli.error("Training requires " + ", ".join(missing))
+        cli.error("Required replay inputs: " + ", ".join(missing))
     if (not args.train_start < args.val_start < args.test_start < args.test_end
             or not 0 < args.latency_ms < args.interval_ms
             or not all(math.isfinite(getattr(args, key)) for key in numeric)
@@ -309,7 +352,10 @@ def main():
             or (args.algo == "PPO" and args.validate_every % 1000)
             or (args.algo == "SAC" and args.validate_every % 4)):
         cli.error("Invalid dates, fees, risk inputs or inconsistent training checkpoints")
-    train(args)
+    if args.preflight:
+        preflight(args)
+    else:
+        train(args)
 
 
 if __name__ == "__main__":

@@ -83,6 +83,39 @@ in the raw tape. It does not enter the earlier day's features.
 
 ## Run training yourself
 
+### Use the 57-column minute export
+
+Build the usual execution tape with `--interval-ms 60000`, keeping the matching
+raw arrival books, historical mark prices, and funding. Then adapt each day's
+minute export into a different tape root.
+
+```bash
+python scripts/adapt_ethusdt_minutes.py --native --summary "$MINUTE_FILE" \
+  --execution-tape "$EXECUTION_PARTITION" --output data/processed/ethusdt/minute_tape \
+  --timestamp-label end --timestamp-unit ms --volume-delta-unit usdt \
+  --big-trade-unit count --big-trade-definition 'USD 100000+ grouped by taker side and trade timestamp' \
+  --assume-available-at-close --summary-lag-minutes 1
+```
+
+Use the availability declaration only for a verified finalized export without a
+publication clock. The example consumes the completed minute at the next minute
+boundary and applies the separately configured order latency after that decision.
+With recorded `available_ms`, omit the declaration. Use zero publication lag only
+when the summary is ready by the decision cutoff. The one-second book Parquet
+uses end-of-window cutoffs and accepts book events strictly before each cutoff.
+It lacks the post-decision arrival book, mark and funding ledger needed for training.
+
+Use `--book-features minute` and the adapted root with the training command below.
+Add `--preflight` to check train, validation and holdout data without fitting a
+policy. The minute profile uses 13 features per row and defaults to 32 rows of
+history. It derives spread, microprice, imbalance at 1/5/10 levels and top-ten sizes
+from endpoint quotes. It also includes taker volume delta, big-trade count and
+signed delta, one-minute mid return, trailing ten-minute realized volatility and
+an absorption proxy (signed flow scaled down by absolute price movement). Compare
+feature subsets with `--minute-features` on validation. Gaps reset the rolling
+features and split episodes. Fee, funding and long/short mechanics use the
+execution ledger independently of the state.
+
 The initial evaluator is **taker-only**. It has a position and notional cap and
 closes positions at episode end using visible depth. Fees and funding reduce
 equity, and execution occurs at a configured delay. The replay terminates
