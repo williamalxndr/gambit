@@ -1,18 +1,18 @@
 """Causal replay of Bybit ETHUSDT linear perpetual order book archives."""
 
+import math
+import re
 from dataclasses import dataclass
 from datetime import date
-import math
 from pathlib import Path
-import re
 from zipfile import ZipFile
 
 import orjson
 from sortedcontainers import SortedDict
 
-
 DAY_MS = 86_400_000
 ARCHIVE = re.compile(r"(\d{4}-\d\d-\d\d)_ETHUSDT_ob(\d+)\.data\.zip(?:\.part)?")
+DECISION_DEPTH = ("imbalance_l5", "imbalance_l10", "bid_qty_l10", "ask_qty_l10")
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +179,9 @@ def sweep_levels(levels, side, quantity_eth, fee_rate, *, limit_price=None):
     return TakerFill(quantity_eth - remaining, remaining, notional, fee_rate * notional)
 
 
-def sampled_books(updates, depth, first_ms, last_ms, interval_ms, max_age_ms, quality, *, levels=False):
+def sampled_books(
+    updates, depth, first_ms, last_ms, interval_ms, max_age_ms, quality, *, levels=False, depth_features=False
+):
     """Emit end-of-window features using only updates available strictly before the cutoff."""
     if interval_ms <= 0 or max_age_ms <= 0 or (last_ms - first_ms) % interval_ms:
         raise ValueError("Decision interval must divide the window and freshness must be positive")
@@ -243,6 +245,16 @@ def sampled_books(updates, depth, first_ms, last_ms, interval_ms, max_age_ms, qu
             )
             if levels:
                 row["bid_levels"], row["ask_levels"] = book.levels()
+            if depth_features:
+                bids, asks = book.levels(10)
+                bid5, ask5 = sum(qty for _, qty in bids[:5]), sum(qty for _, qty in asks[:5])
+                bid10, ask10 = sum(qty for _, qty in bids), sum(qty for _, qty in asks)
+                row.update(
+                    imbalance_l5=(bid5 - ask5) / (bid5 + ask5),
+                    imbalance_l10=(bid10 - ask10) / (bid10 + ask10),
+                    bid_qty_l10=bid10,
+                    ask_qty_l10=ask10,
+                )
         yield row
     # Some Bybit packs end with the following day's opening snapshot. Audit the
     # entire archive, but keep that snapshot out of this day's features.

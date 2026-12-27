@@ -10,10 +10,9 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from gambit.l2 import DAY_MS, archive_key, read_updates, sampled_books
+from gambit.l2 import DAY_MS, DECISION_DEPTH, archive_key, read_updates, sampled_books
 
-
-FEATURES = ("bid_price", "ask_price", "mid_price", "microprice", "imbalance_l1", "ofi_l1")
+FEATURES = ("bid_price", "ask_price", "mid_price", "microprice", "imbalance_l1", "ofi_l1", *DECISION_DEPTH)
 LEVELS = pa.list_(pa.list_(pa.float64(), 2))
 SCHEMA = pa.schema([
     ("decision_ms", pa.int64()), ("book_asof_ms", pa.int64()), ("mark_asof_ms", pa.int64()),
@@ -60,7 +59,7 @@ def build(args):
     funding_cuts = ft.searchsorted(cuts, side="right")
     funding_arrivals = ft.searchsorted(arrivals, side="right")
     obs = sampled_books(read_updates(args.archive), depth, lo, hi,
-                        args.interval_ms, args.max_book_age_ms, Counter())
+                        args.interval_ms, args.max_book_age_ms, Counter(), depth_features=True)
     exec_books = sampled_books(read_updates(args.archive), depth, lo + args.latency_ms,
                                hi + args.latency_ms, args.interval_ms, args.max_book_age_ms,
                                Counter(), levels=True)
@@ -71,6 +70,7 @@ def build(args):
     rows, count = [], 0
     schema = SCHEMA.with_metadata({
         b"instrument": b"Bybit linear ETHUSDT", b"utc_date": str(day).encode(),
+        b"format_version": b"2", b"archive_depth": str(depth).encode(),
         b"decision_ms": str(args.interval_ms).encode(), b"latency_ms": str(args.latency_ms).encode(),
         b"book_zip": args.archive.name.encode(), b"mark_file": args.mark.name.encode(),
         b"funding_file": args.funding.name.encode(),

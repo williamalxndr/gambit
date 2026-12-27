@@ -60,12 +60,11 @@ in the raw tape. It does not enter the earlier day's features.
    prices, funding settlements and contract rules by symbol and UTC interval.
    Freeze an input manifest with file hashes and keep data gaps visible. Track
    coverage separately for the 500-level and 200-level publication regimes.
-2. **Build and calibrate the perpetual replay.** Start with taker-only orders
-   and a small position cap chosen for the experiment. `taker_sweep` walks a
-   valid book at an already chosen execution time and requires an explicit
-   fee fraction. A perpetual simulator still needs the arrival clock, lot and
-   price grids, position limits, margin, mark-to-market, funding, and risk
-   actions. Use account-specific fees and a measured latency distribution.
+2. **Calibrate the taker replay.** Choose a small position cap and use the
+   account's fees and measured order latency. Replay uses the arrival book,
+   lot size, minimum order size, position limits, mark prices, and funding.
+   Rebuild a separate tape with a slower arrival delay for a latency stress run.
+   Capacity and venue margin rules need separate validation before live use.
    Maker fills require trade prints and a queue model calibrated against
    execution logs. Published L2 gives aggregate size per price level.
 3. **Run chronology-based experiments.** Use rolling validation blocks to
@@ -81,11 +80,6 @@ in the raw tape. It does not enter the earlier day's features.
    inventory reconciliation and stale data handling against the simulator.
    Set an explicit risk budget and validate limits and stop behavior before
    allocating capital.
-
-The current local archive has several days of books. Trade prints, funding and
-mark prices are missing locally. The generated features validate tape
-reconstruction and data handling. They are insufficient to fit or evaluate a
-production scalping model.
 
 ## Run training yourself
 
@@ -104,8 +98,10 @@ before and after the day. Timestamps are integer UTC epoch milliseconds.
 Use the historical mark and funding applicable to this contract. If funding
 coverage is uncertain, leave the day out. The builder writes an independent
 Parquet day and omits decisions with an unusable synchronized book or mark.
-Train and validation dates are UTC, and their configured endpoints are
-exclusive.
+Training, validation, and holdout date ranges are UTC. Each end date is exclusive.
+The current tape format adds top-five and top-ten imbalance and top-ten bid
+and ask sizes from the decision book. It retains separate full-depth arrival
+books for order execution. Rebuild existing tapes to use the new features.
 
 ```bash
 python -m pip install -e '.[l2,experiments]'
@@ -120,21 +116,33 @@ python scripts/build_ethusdt_tape.py \
 
 python experiments/train_ethusdt.py \
   --tape data/processed/ethusdt/tape --algo PPO --seed 0 \
-  --train-start "$TRAIN_START" --val-start "$VAL_START" --test-start "$TEST_START" \
+  --train-start "$TRAIN_START" --val-start "$VAL_START" \
+  --test-start "$TEST_START" --test-end "$TEST_END" \
   --latency-ms "$LATENCY_MS" --taker-fee "$TAKER_FEE" --initial-equity "$INITIAL_USDT" \
   --max-eth "$MAX_ETH" --max-notional-fraction "$MAX_NOTIONAL_FRACTION" \
   --qty-step "$QTY_STEP" --min-qty "$MIN_QTY" --min-notional "$MIN_NOTIONAL"
 ```
 
-Use `--algo SAC` for SAC or change `--seed` to repeat a run. Both algorithms
-optimize undiscounted log equity. Reward normalization is disabled. Observation
+PPO and SAC use three hidden layers of widths 256, 256 and 128 in their actor
+and value networks, and default to one million steps per seed. Market inputs
+include the latest 32 consecutive decision rows, or 32 seconds at the default
+one-second interval. Each starts with data from its own contiguous window.
+Use `--net-arch default` to compare with Stable-Baselines3's default network
+using identical observations, or set widths explicitly with `--net-arch`.
+`--book-features l1 --lookback 1` restores the previous eight-value observation.
+
+Both algorithms optimize undiscounted log equity. Observation normalization
 statistics update on training episodes only. Checkpoint selection uses mean net
-log return over fixed, non-overlapping validation episodes. The script has no
-test fitting or test checkpoint selection. It leaves test days unopened.
+log return over fixed, non-overlapping validation episodes. Cash and a policy
+that targets the current best-quote imbalance also run on those same windows.
+Use matched seeds such as `0`, `1`, and `2` and keep the dates, fees, latency,
+and risk limits fixed when comparing architectures. Choose configurations on
+validation before opening the holdout.
 
 The default run directory is `experiments/results/ETHUSDT/PPO/seed_0/`.
 It contains the best checkpoint, its normalization state, `run.json`,
-`learning_curve.csv`, and `learning_curve.png`. The PNG is updated after each
+`validation_episodes.csv`, `learning_curve.csv`, and `learning_curve.png`.
+The PNG includes the two validation baselines and is updated after each
 validation checkpoint. Its training trace is a rolling mean over 50 episodes,
 and the validation band shows one sample standard deviation of episode returns,
 which is not a confidence interval. To show or recreate an existing chart
@@ -144,3 +152,20 @@ without training, run
 python experiments/train_ethusdt.py \
   --plot-only experiments/results/ETHUSDT/PPO/seed_0/learning_curve.csv --show
 ```
+
+Evaluate a selected checkpoint on its saved holdout dates. This uses the saved
+training normalizer and reports net P&L, fees, funding, turnover, fills, and
+maximum drawdown per episode for the model and both baselines.
+
+```bash
+RUN_DIR=experiments/results/ETHUSDT/PPO/seed_0
+python experiments/train_ethusdt.py --evaluate-only "$RUN_DIR" --test-episodes 0
+python experiments/train_ethusdt.py --evaluate-only "$RUN_DIR" --test-episodes 0 --fee-multiplier 1.5
+python experiments/train_ethusdt.py --evaluate-only "$RUN_DIR" --test-episodes 0 \
+  --tape "$SLOWER_TAPE" --latency-ms "$STRESS_LATENCY_MS"
+```
+
+Holdout reports start each episode with a flat account and close it at the end.
+They measure performance under those episode rules. Match start and end timestamps
+across reports when a rebuilt tape changes the set of eligible windows. For live
+readiness, use the shadow-execution and risk checks above.

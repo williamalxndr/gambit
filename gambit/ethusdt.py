@@ -1,20 +1,21 @@
 """Bounded taker-only ETHUSDT replay for offline policy research."""
 
-from dataclasses import dataclass
-from functools import lru_cache
 import math
+from dataclasses import dataclass
+from datetime import date
+from functools import lru_cache
+from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
 import pyarrow.parquet as pq
 
-from .l2 import sweep_levels
-
+from .l2 import DAY_MS, DECISION_DEPTH, sweep_levels
 
 MARKET = ("bid_price", "ask_price", "mid_price", "microprice", "imbalance_l1", "ofi_l1")
-INPUT_COLUMNS = (
-    "decision_ms", "book_asof_ms", "mark_asof_ms", "mark_price", *MARKET, "arrival_ms",
-    "arrival_asof_ms", "bid_levels", "ask_levels", "funding_before_usdt_per_eth",
+OBSERVATION_COLUMNS = ("decision_ms", "book_asof_ms", "mark_asof_ms", "mark_price", *MARKET)
+EXECUTION_COLUMNS = (
+    "arrival_ms", "arrival_asof_ms", "bid_levels", "ask_levels", "funding_before_usdt_per_eth",
     "funding_after_usdt_per_eth",
 )
 
@@ -31,32 +32,46 @@ class ReplayConfig:
     qty_step: float
     min_qty: float
     min_notional: float
+    lookback: int = 1
+    use_depth: bool = False
 
 
 @lru_cache(maxsize=3)
-def load_tape(path):
-    return pq.ParquetFile(path).read(columns=list(INPUT_COLUMNS))
+def load_tape(path, use_depth):
+    columns = (*OBSERVATION_COLUMNS, *EXECUTION_COLUMNS, *(DECISION_DEPTH if use_depth else ()))
+    return pq.ParquetFile(path).read(columns=list(columns))
 
 
 class PerpetualReplay(gym.Env):
     """Flat initial account, fixed risk cap, terminal taker close, net log-equity reward."""
 
     def __init__(self, paths, config):
-        self.paths = list(paths)
+        self.paths = [Path(path) for path in paths]
         self.config = config
+        if config.lookback < 1 or not 0 < config.latency_ms < config.interval_ms:
+            raise ValueError("Lookback and decision/arrival clocks must be valid")
         # Each pair describes a continuous range of eligible starts inside one UTC day.
         self.starts = []
         self.counts = []
         for path in self.paths:
-            tape = pq.ParquetFile(path).read(columns=["decision_ms", "arrival_ms"])
+            source = pq.ParquetFile(path)
+            if config.use_depth and not set(DECISION_DEPTH).issubset(source.schema_arrow.names):
+                raise ValueError(f"{path} lacks decision-time L2 features. Rebuild it or choose --book-features l1.")
+            tape = source.read(columns=["decision_ms", "arrival_ms"])
             times = tape["decision_ms"].to_numpy()
             if (np.diff(times) <= 0).any() or (
                 tape["arrival_ms"].to_numpy() - times != config.latency_ms
             ).any():
                 raise ValueError(f"Invalid timing or mismatched latency in {path}")
+            partition = path.parent.name
+            if partition.startswith("date="):
+                day = date.fromisoformat(partition.removeprefix("date="))
+                day_start = (day - date(1970, 1, 1)).days * DAY_MS
+                if ((times < day_start) | (times >= day_start + DAY_MS)).any():
+                    raise ValueError(f"Decision time outside its UTC partition: {path}")
             edges = np.r_[0, np.flatnonzero(np.diff(times) != config.interval_ms) + 1, len(times)]
             for left, right in zip(edges[:-1], edges[1:]):
-                count = int(right - left - config.horizon)
+                count = int(right - left - config.horizon - config.lookback + 1)
                 if count > 0:
                     self.starts.append((path, int(left)))
                     self.counts.append(count)
@@ -64,20 +79,24 @@ class PerpetualReplay(gym.Env):
         if not len(self.cumulative):
             raise ValueError("No complete ETHUSDT episodes in the selected date range")
         self.action_space = gym.spaces.Box(-1.0, 1.0, (1,), dtype=np.float32)
-        self.observation_space = gym.spaces.Box(-np.inf, np.inf, (8,), dtype=np.float32)
+        self.market_width = 9 if config.use_depth else 5
+        self.observation_space = gym.spaces.Box(
+            -np.inf, np.inf, (self.market_width * config.lookback + 3,), dtype=np.float32
+        )
         self.done = True
 
     @property
     def eligible_count(self):
         return int(self.cumulative[-1])
 
-    def validation_starts(self, maximum):
-        """Select evenly spaced, non-overlapping episodes within this split."""
+    def validation_starts(self, maximum=None):
+        """Select chronological episodes with disjoint replay and warm-up windows."""
         offsets = np.r_[0, self.cumulative[:-1]]
-        step = self.config.horizon + 1
+        step = self.config.horizon + self.config.lookback
         block_counts = np.asarray([(count - 1) // step + 1 for count in self.counts])
         blocks = np.cumsum(block_counts)
-        chosen = np.linspace(0, blocks[-1] - 1, min(maximum, blocks[-1]), dtype=np.int64)
+        n = blocks[-1] if maximum is None else min(maximum, blocks[-1])
+        chosen = np.linspace(0, blocks[-1] - 1, n, dtype=np.int64)
         groups = blocks.searchsorted(chosen, side="right")
         previous = np.r_[0, blocks[:-1]]
         return (offsets[groups] + (chosen - previous[groups]) * step).tolist()
@@ -92,33 +111,62 @@ class PerpetualReplay(gym.Env):
         group = int(self.cumulative.searchsorted(selection, side="right"))
         path, start = self.starts[group]
         offset = int(selection - (self.cumulative[group - 1] if group else 0))
-        self.tape = load_tape(path).slice(start + offset, self.config.horizon + 1)
+        self.tape = load_tape(path, self.config.use_depth).slice(
+            start + offset, self.config.horizon + self.config.lookback
+        )
+        self.times = self.tape["decision_ms"].to_numpy()
+        self.marks = self.tape["mark_price"].to_numpy()
+        self.market = self._market_features()
         self.i = 0
         self.position = 0.0
         self.equity = self.config.initial_equity
         self.done = False
-        return self._observation(self._row()), {}
+        return self._observation(), {"decision_ms": int(self.times[self._index])}
 
-    def _row(self):
-        return {name: self.tape[name][self.i].as_py() for name in INPUT_COLUMNS}
+    @property
+    def _index(self):
+        return self.i + self.config.lookback - 1
 
-    def _observation(self, row):
-        if (not row["book_asof_ms"] < row["decision_ms"]
-                or not row["mark_asof_ms"] < row["decision_ms"]):
+    @property
+    def imbalance(self):
+        """Latest L1 imbalance, exposed to the deterministic comparison policy."""
+        return float(self.market[self._index, 2])
+
+    def _market_features(self):
+        fields = (*OBSERVATION_COLUMNS, *(DECISION_DEPTH if self.config.use_depth else ()))
+        values = {name: self.tape[name].to_numpy() for name in fields}
+        if not all(np.isfinite(column).all() for column in values.values()):
+            raise ValueError("Nonfinite ETHUSDT observation inputs")
+        if ((values["book_asof_ms"] >= self.times).any() or
+                (values["mark_asof_ms"] >= self.times).any()):
             raise ValueError("Observation uses a future price timestamp")
-        mid = row["mid_price"]
-        bid, ask, mark = row["bid_price"], row["ask_price"], row["mark_price"]
-        if not 0 < bid < ask or not mid > 0 or not mark > 0:
+        mid, bid, ask = (values[name] for name in ("mid_price", "bid_price", "ask_price"))
+        if ((bid <= 0) | (ask <= bid) | (mid <= 0) | (self.marks <= 0)).any():
             raise ValueError("Invalid ETHUSDT price")
-        values = np.array([
-            (ask - bid) / mid, (row["microprice"] - mid) / mid, row["imbalance_l1"],
-            np.arcsinh(row["ofi_l1"]), (mid - mark) / mark, self.position / self.config.max_eth,
+        columns = [
+            (ask - bid) / mid, (values["microprice"] - mid) / mid, values["imbalance_l1"],
+            np.arcsinh(values["ofi_l1"]), (mid - self.marks) / self.marks,
+        ]
+        if self.config.use_depth:
+            bid_size, ask_size = values["bid_qty_l10"], values["ask_qty_l10"]
+            if ((bid_size <= 0) | (ask_size <= 0)).any():
+                raise ValueError("Invalid ETHUSDT decision depth")
+            columns.extend([
+                values["imbalance_l5"], values["imbalance_l10"], np.log1p(bid_size), np.log1p(ask_size)
+            ])
+        market = np.column_stack(columns).astype(np.float32)
+        if not np.isfinite(market).all():
+            raise ValueError("Invalid ETHUSDT market feature")
+        return market
+
+    def _observation(self):
+        history = self.market[self.i:self._index + 1].ravel()
+        account = np.array([
+            self.position / self.config.max_eth,
             math.log(self.equity / self.config.initial_equity),
             (self.config.horizon - self.i) / self.config.horizon,
         ], dtype=np.float32)
-        if not np.isfinite(values).all():
-            raise ValueError("Invalid ETHUSDT observation")
-        return values
+        return np.concatenate((history, account))
 
     def step(self, action):
         if self.done:
@@ -127,31 +175,32 @@ class PerpetualReplay(gym.Env):
         if action.shape != (1,) or not -1 <= action[0] <= 1:
             raise ValueError("Expected one finite target position fraction in [-1, 1]")
         config = self.config
-        current = self._row()
-        self.i += 1
-        nxt = self._row()
-        if not current["decision_ms"] < current["arrival_ms"] < nxt["decision_ms"]:
+        idx = self._index
+        current = {name: self.tape[name][idx].as_py() for name in EXECUTION_COLUMNS}
+        if not self.times[idx] < current["arrival_ms"] < self.times[idx + 1]:
             raise ValueError("Arrival is outside the decision interval")
         if not current["arrival_asof_ms"] < current["arrival_ms"]:
             raise ValueError("Execution book is not available before arrival")
+        self.i += 1
         self.done = self.i == config.horizon
         before = self.equity
-        mark = current["mark_price"]
+        mark, next_mark = self.marks[idx:idx + 2]
         old_position = self.position
         cap = min(config.max_eth, config.max_notional_fraction * before / mark)
         lots = math.floor(abs(float(action[0])) * cap / config.qty_step)
         target = 0.0 if self.done else math.copysign(lots * config.qty_step, float(action[0]))
         difference = target - old_position
         quantity = abs(difference)
-        fees = signed = change_pnl = 0.0
+        fees = signed = change_pnl = notional = 0.0
         if quantity >= config.min_qty and quantity * mark >= config.min_notional and quantity > 0:
             side = "buy" if difference > 0 else "sell"
             fill = sweep_levels((current["bid_levels"], current["ask_levels"]), side, quantity,
                                 config.fee_rate)
             signed = math.copysign(fill.filled_eth, difference)
             fees = fill.fee_usdt
+            notional = fill.notional_usdt
             if fill.filled_eth:
-                change_pnl = signed * (nxt["mark_price"] - fill.vwap)
+                change_pnl = signed * (next_mark - fill.vwap)
         self.position = old_position + signed
         if self.done and abs(self.position) > config.qty_step * 1e-8:
             raise RuntimeError("Insufficient executable size for terminal close; change the risk cap or tape")
@@ -159,10 +208,11 @@ class PerpetualReplay(gym.Env):
             old_position * current["funding_before_usdt_per_eth"]
             + self.position * current["funding_after_usdt_per_eth"]
         )
-        self.equity += old_position * (nxt["mark_price"] - mark) + change_pnl - fees - funding
+        self.equity += old_position * (next_mark - mark) + change_pnl - fees - funding
         if not math.isfinite(self.equity) or self.equity <= 0:
             raise ArithmeticError("Equity failed; this replay has no liquidation model")
         reward = math.log(self.equity / before)
         info = {"equity": self.equity, "position_eth": self.position, "taker_fee_usdt": fees,
-                "funding_usdt": funding, "filled_eth": signed}
-        return self._observation(nxt), reward, self.done, False, info
+                "funding_usdt": funding, "filled_eth": signed, "notional_usdt": notional,
+                "decision_ms": int(self.times[self._index])}
+        return self._observation(), reward, self.done, False, info

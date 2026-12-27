@@ -46,6 +46,20 @@ def test_causal_cutoff_stale_book_and_ofi():
     assert counts["messages"] == 4
 
 
+def test_decision_depth_excludes_future_available_updates():
+    bids = [(100 - i, 1) for i in range(12)]
+    asks = [(101 + i, 2) for i in range(12)]
+    messages = [update(75, 1, snapshot=True, bids=bids, asks=asks),
+                update(120, 2, bids=[(100, 21), (89, 1000)])]
+    first, second = sampled_books(messages, 12, 0, 200, 100, 200, Counter(), depth_features=True)
+    assert first["bid_qty_l10"] == 10 and first["ask_qty_l10"] == 20
+    assert first["imbalance_l5"] == pytest.approx(-1 / 3)
+    assert first["imbalance_l10"] == pytest.approx(-1 / 3)
+    assert second["bid_qty_l10"] == 30
+    assert second["imbalance_l5"] == pytest.approx(15 / 35)
+    assert second["imbalance_l10"] == pytest.approx(1 / 5)
+
+
 def test_taker_sweep_visible_liquidity_and_explicit_quote_fee():
     book = OrderBook(3)
     book.apply(update(1, 1, snapshot=True, bids=[(99, 3), (98, 4)],
@@ -118,21 +132,75 @@ def test_perpetual_ledger_funding_fill_fee_and_terminal_close(tmp_path):
     assert r1 + r2 == pytest.approx(math.log(info["equity"] / 1000))
 
 
+def test_replay_lookback_and_holdout_baselines_use_matched_past_windows(tmp_path):
+    from dataclasses import replace
+
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+
+    from experiments.train_ethusdt import baseline_episodes, tape_paths
+    from gambit.ethusdt import PerpetualReplay, ReplayConfig
+
+    path = tmp_path / "tape.parquet"
+    rows = []
+    for t in (1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 10_000, 11_000, 12_000, 13_000):
+        rows.append({
+            "decision_ms": t, "book_asof_ms": t - 1, "mark_asof_ms": t - 1, "mark_price": 100.0,
+            "bid_price": 99.0, "ask_price": 101.0, "mid_price": 100.0, "microprice": 100.0,
+            "imbalance_l1": t / 20_000, "ofi_l1": 0.0, "imbalance_l5": 0.0, "imbalance_l10": 0.0,
+            "bid_qty_l10": 3.0, "ask_qty_l10": 3.0,
+            "arrival_ms": t + 25, "arrival_asof_ms": t + 24,
+            "bid_levels": [[99.0, 1000.0]], "ask_levels": [[101.0, 1000.0]],
+            "funding_before_usdt_per_eth": 0.0, "funding_after_usdt_per_eth": 0.0,
+        })
+    tape = pa.Table.from_pylist(rows)
+    pq.write_table(tape, path)
+    config = ReplayConfig(1000, 25, 2, 1000, .001, 1, 1, .1, .1, 0, lookback=2, use_depth=True)
+    env = PerpetualReplay([path], config)
+    starts = env.validation_starts()
+    assert starts == [0, 4, 5]
+    assert env.validation_starts(2) == [0, 5]
+    obs, info = env.reset(options={"start": 0})
+    assert info["decision_ms"] == 2000
+    assert obs.shape == (21,)
+    assert obs[[2, 11]] == pytest.approx([.05, .10])
+    assert obs[[7, 8, 16, 17]] == pytest.approx([1.38629436] * 4)
+    scores = list(baseline_episodes(env, starts))
+    assert [row["start_ms"] for row in scores] == [2000, 6000, 11_000] * 2
+    assert all(row["net_pnl_usdt"] == 0 and row["fills"] == 0 for row in scores[:3])
+    assert all(row["taker_fees_usdt"] > 0 and row["turnover_usdt"] > 0 for row in scores[3:])
+
+    partition = tmp_path / "date=2024-01-01" / "tape.parquet"
+    partition.parent.mkdir()
+    pq.write_table(tape, partition)
+    from datetime import date
+
+    assert tape_paths(tmp_path, date(2024, 1, 1), date(2024, 1, 2)) == [partition]
+    assert tape_paths(tmp_path, date(2023, 1, 1), date(2024, 1, 1)) == []
+    with pytest.raises(ValueError, match="outside its UTC partition"):
+        PerpetualReplay([partition], config)
+
+    legacy = tmp_path / "legacy.parquet"
+    pq.write_table(tape.drop(["imbalance_l5", "imbalance_l10", "bid_qty_l10", "ask_qty_l10"]), legacy)
+    with pytest.raises(ValueError, match="lacks decision-time L2 features"):
+        PerpetualReplay([legacy], config)
+    assert PerpetualReplay([legacy], replace(config, lookback=1, use_depth=False)).observation_space.shape == (8,)
+
+
 def test_training_tape_builder_separates_funding_before_and_after_arrival(tmp_path):
+    import json
     from argparse import Namespace
     from datetime import date, timedelta
-    import json
-    from pathlib import Path
-    import runpy
     from zipfile import ZipFile
 
     pytest.importorskip("pyarrow")
     import pandas as pd
     from pyarrow.parquet import ParquetFile
 
-    cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/build_ethusdt_tape.py"))
+    from scripts import build_ethusdt_tape
+
     day = date(2024, 1, 1)
-    lo = cli["to_ms"](day)
+    lo = build_ethusdt_tape.to_ms(day)
     hour = 3_600_000
     source = tmp_path / f"{day}_ETHUSDT_ob200.data.zip"
     row = {"topic": "orderbook.200.ETHUSDT", "type": "snapshot", "ts": lo - 100,
@@ -147,7 +215,7 @@ def test_training_tape_builder_separates_funding_before_and_after_arrival(tmp_pa
         "funding_rate": [.001, .001, .002, .001],
         "settlement_mark_price": [100, 100, 102, 100],
     }).to_csv(funding, index=False)
-    cli["build"](Namespace(
+    build_ethusdt_tape.build(Namespace(
         archive=source, mark=mark, funding=funding, funding_from=day,
         funding_until=day + timedelta(days=1), funding_max_gap_ms=86_400_000,
         interval_ms=6 * hour, latency_ms=1000, max_book_age_ms=86_400_000,
@@ -158,5 +226,6 @@ def test_training_tape_builder_separates_funding_before_and_after_arrival(tmp_pa
     first = tape.slice(0, 1).to_pylist()[0]
     assert first["decision_ms"] == lo + 6 * hour
     assert first["arrival_ms"] == first["decision_ms"] + 1000
+    assert first["bid_qty_l10"] == 2 and first["ask_qty_l10"] == 2
     assert first["funding_before_usdt_per_eth"] == pytest.approx(.1)
     assert first["funding_after_usdt_per_eth"] == pytest.approx(.204)
