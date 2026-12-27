@@ -1,0 +1,23 @@
+# Virtual environment
+.venv
+venv/
+experiments-venv/
+
+# Python cache and compiled files
+**/pycache/
+**/*.pyc
+**/*.pyo
+**/*.pyd
+
+# Local package builds and test runs
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Downloaded market data are local research inputs.
+data/.cache/
+data/*/*.csv
+data/*/*.csv.tmp
+data/*.json.tmp
+

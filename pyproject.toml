@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gambit"
+version = "0.1.0"
+description = "Finite-horizon Gymnasium environments for funded historical market replay"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["gymnasium>=1.0", "numpy>=1.23", "pandas>=2"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+experiments = ["stable-baselines3>=2.8,<3", "matplotlib>=3.10,<4"]
+
+[tool.setuptools.packages.find]
+include = ["gambit*"]

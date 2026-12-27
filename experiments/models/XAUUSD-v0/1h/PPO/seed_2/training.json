@@ -1,0 +1,59 @@
+{
+  "env": "XAUUSD-v0",
+  "timeframe": "1h",
+  "algorithm": "PPO",
+  "seed": 2,
+  "train_timesteps": 100000,
+  "gamma": 1.0,
+  "episode_length": 63,
+  "fit_data_sha256": "537be2a57c4ce91ce071ec52efc220b64801690b0aa85efb677fab58cd4fff5b",
+  "split_boundaries_utc": [
+    "2009-01-01T00:00:00+00:00",
+    "2021-01-01T00:00:00+00:00",
+    "2024-01-01T00:00:00+00:00",
+    "2027-01-01T00:00:00+00:00"
+  ],
+  "sb3_version": "2.9.2",
+  "torch_version": "2.16.0",
+  "settings": {
+    "n_steps": 1000,
+    "batch_size": 100
+  },
+  "normalize_market_only": true,
+  "execution_rates": {
+    "buy_fee": 0.0,
+    "sell_fee": 0.0,
+    "buy_spread": 0.0,
+    "sell_spread": 0.0,
+    "buy_slippage": 0.0,
+    "sell_slippage": 0.0
+  },
+  "training_events_utc": [
+    "2009-03-15T23:00:00+00:00",
+    "2020-12-31T22:00:00+00:00"
+  ],
+  "validation_events_utc": [
+    "2021-01-04T00:00:00+00:00",
+    "2023-12-29T22:00:00+00:00"
+  ],
+  "best_timesteps": 100000,
+  "validation": [
+    {
+      "timesteps": 25000,
+      "validation_log_return": -0.0953530550886057
+    },
+    {
+      "timesteps": 50000,
+      "validation_log_return": -0.08668594427981943
+    },
+    {
+      "timesteps": 75000,
+      "validation_log_return": -0.051953839486227706
+    },
+    {
+      "timesteps": 100000,
+      "validation_log_return": -0.020979800710877933
+    }
+  ],
+  "duration_seconds": 203.31
+}
